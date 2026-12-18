@@ -146,8 +146,9 @@ Run `s-claude help` for every command.
    sandbox and revokes its port tokens.
 2. Delete the keeper and the template, which hold the Claude login and the session image. Their
    names are `keeper` (by default `s-claude-keeper`) and `template` in
-   `~/.config/s-claude/config.json`: `archil sandbox delete KEEPER`, then
-   `archil sandbox delete TEMPLATE`, adding `--profile P` if the file sets `archil_profile`.
+   `~/.config/s-claude/config.json`: `archil sandbox stop KEEPER` (Archil deletes only a stopped
+   sandbox), `archil sandbox delete KEEPER`, then `archil sandbox delete TEMPLATE`, adding
+   `--profile P` to each if the file sets `archil_profile`.
    (`s-claude setup` deletes a template it replaces, unless a session was made from it;
    `archil sandbox list` shows any left over.)
 3. Delete the local files: `~/.config/s-claude` (settings and the ssh config for sandboxes),
