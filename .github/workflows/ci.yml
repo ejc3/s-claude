@@ -1,0 +1,26 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - run: go vet ./...
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: sudo apt-get update -qq && sudo apt-get install -y jq openssl
+      # The proxy and relay tests run the node programs; they fail (not skip) without node.
+      - run: go test -race ./...
+      # bash -n checks only its first file: one call per script.
+      - run: for f in internal/sandbox/assets/setup-template.sh internal/sandbox/assets/s-claude-run internal/sandbox/assets/s-claude-keeper internal/sandbox/assets/s-claude-link; do bash -n "$f" || exit 1; done
+      - run: sh -n internal/sandbox/assets/s-claude-state
+      - run: for f in internal/sandbox/assets/*.mjs; do node --check "$f" || exit 1; done

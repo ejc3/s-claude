@@ -1,0 +1,53 @@
+#!/bin/bash
+# s-claude-run ID DIR NAME [new|resume|fork SRC_ID]: starts Claude for an s-claude session. tmux
+# session "claude" runs this; when Claude exits, the tmux session ends and the sandbox pauses.
+#
+# Claude here holds only a placeholder login. Its requests to Anthropic go to s-claude-relay
+# (/etc/hosts), which passes them to the keeper sandbox's proxy; the proxy puts in the real token.
+set -uo pipefail
+id=$1 dir=$2 name=$3 mode=${4:-new} src=${5:-}
+. /etc/s-claude/env.sh
+D=${S_CLAUDE_ETC:-/etc/s-claude}
+R=/run/s-claude
+mkdir -p $R
+rm -f $R/start-error
+fail() { echo "$1" > $R/start-error; echo "s-claude: $1"; exit 3; }
+
+[ -s $D/link.json ] && [ -s $D/keeper-ca.pem ] || fail "this sandbox has no link to the keeper: run \`s-claude wake $name\` on your machine"
+old_umask=$(umask)
+umask 077
+creds=/root/.claude/.credentials.json
+jq '{claudeAiOauth: .profile.claudeAiOauth}' $D/link.json > $creds.new && mv $creds.new $creds \
+  || fail "could not write Claude's placeholder login"
+cfg=/root/.claude.json tmp=$(mktemp /root/.claude.json.XXXXXX)
+jq --slurpfile l $D/link.json --arg d "$dir" \
+  '.oauthAccount=$l[0].profile.oauthAccount | .userID=($l[0].profile.userID // .userID) | .projects[$d].hasTrustDialogAccepted=true' \
+  "$cfg" > "$tmp" && mv "$tmp" "$cfg" || fail "could not write Claude's account file"
+umask "$old_umask"   # Claude and the commands it runs make files as usual
+
+# Anthropic's hosts resolve to the relay. Everything else this sandbox reaches directly.
+for h in api.anthropic.com mcp-proxy.anthropic.com platform.claude.com console.anthropic.com; do
+  grep -qE "^127\.0\.0\.1[[:space:]]+$h\$" /etc/hosts || echo "127.0.0.1 $h" >> /etc/hosts
+done
+# One relay per sandbox; it survives pauses, and a cold start runs this again.
+if ! ss -ltn 'sport = :443' 2>/dev/null | grep -q 127.0.0.1:443; then
+  setsid flock -n $R/relay.lock node /usr/local/lib/s-claude/s-claude-relay.mjs >> $R/relay.log 2>&1 < /dev/null &
+  for _ in $(seq 1 50); do ss -ltn 'sport = :443' | grep -q 127.0.0.1:443 && break; sleep 0.1; done
+  ss -ltn 'sport = :443' | grep -q 127.0.0.1:443 || fail "the relay did not start: $(tail -n 3 $R/relay.log)"
+fi
+# One watcher per sandbox: it holds the sandbox up while the session is in use (s-claude-watch.mjs).
+if ! ss -ltn 'sport = :8444' 2>/dev/null | grep -q ':8444'; then
+  setsid flock -n $R/watch.lock node /usr/local/lib/s-claude/s-claude-watch.mjs >> $R/watch.log 2>&1 < /dev/null &
+fi
+export NODE_EXTRA_CA_CERTS=$D/keeper-ca.pem
+# A Claude that died while working left "working" behind; this one starts idle.
+t=$(mktemp $R/state.XXXXXX) && printf 'idle %s\n' "$(date +%s)" > "$t" && mv "$t" $R/state
+
+cd "$dir" || fail "no folder $dir in the sandbox"
+# has ID: Claude has a conversation ID here (a session archived before its first prompt has none).
+has() { compgen -G "/root/.claude/projects/*/$1.jsonl" > /dev/null; }
+case $mode in
+  resume) if has "$id"; then exec claude --resume "$id" --remote-control "$name"; fi ;;
+  fork) if has "$src"; then exec claude --resume "$src" --fork-session --session-id "$id" --remote-control "$name"; fi ;;
+esac
+exec claude --session-id "$id" --remote-control "$name"

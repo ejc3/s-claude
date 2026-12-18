@@ -1,0 +1,14 @@
+#!/bin/sh
+# Claude hook: records whether Claude is working, for s-claude-watch, which holds the sandbox up
+# while it is. Hooks can run at the same time, so each writes its own temporary file.
+cat >/dev/null
+mkdir -p /run/s-claude
+# The state and the turns line are written together, under one lock, so they agree in order.
+# A hook must never hold Claude up, so after five seconds (another hook stuck) it writes anyway.
+exec 7>/run/s-claude/hook.lock
+flock -w 5 7 || true
+t=$(mktemp /run/s-claude/state.XXXXXX) && printf '%s %s\n' "$1" "$(date +%s)" > "$t" && mv "$t" /run/s-claude/state
+# One line per call, appended in order: `s-claude send --wait` reads it to see its prompt taken
+# ("working") and finished ("idle"), however quickly.
+echo "$1" >> /run/s-claude/turns
+exit 0

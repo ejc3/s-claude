@@ -1,0 +1,173 @@
+#!/bin/bash
+# s-claude-keeper login | renew | renew-if-due SECONDS | status | profile: the keeper sandbox's
+# side of the Claude login.
+#
+# The login (with its refresh token) lives only on this sandbox's own disk, in $P. s-claude-proxy
+# reads its access token for every request it forwards, and runs `renew-if-due` when it is about
+# to expire. Sessions get only `profile`: the login's shape and account with placeholder tokens.
+#
+# A renewal rotates the refresh token and revokes the old one at once, so the rotated login is
+# written to durable staging on this disk before anything else, and every run first recovers a
+# rotation that an earlier run did not finish adopting.
+set -euo pipefail
+if [ -r /etc/s-claude/env.sh ]; then . /etc/s-claude/env.sh; fi
+P=${S_CLAUDE_PRIVATE:-/root/.s-claude-login}   # overridable for tests
+PLACEHOLDER=sk-ant-oat01-s-claude-placeholder
+umask 077
+mkdir -p "$P"
+# One command at a time holds the lock. A sign-in takes it only to save the new login, not while
+# it waits for the person, so an abandoned sign-in never holds up renewals. Programs started
+# from here do not inherit it (9>&-).
+exec 9>"$P/.lock"
+[ "${1:-}" = login ] || flock 9
+
+expiry() { jq -r '.claudeAiOauth.expiresAt // 0' "$1" 2>/dev/null || echo 0; }
+
+# field FILE KEY: a field of a credentials file; "" if the file does not exist. A file that exists
+# but cannot be read or parsed is an error (the caller's assignment then stops the script), never
+# an empty answer: an empty answer can lead to deleting the only copy of a login.
+field() {
+  [ -e "$1" ] || { echo ""; return 0; }
+  jq -er ".claudeAiOauth.$2 // \"\"" "$1"
+}
+
+# put SRC DEST: copy SRC over DEST atomically and durably.
+put() {
+  cp "$1" "$2.new" && sync "$2.new" && mv "$2.new" "$2" && sync "$(dirname "$2")"
+}
+
+# adopt DIR: make the renewal in DIR (credentials and account file) the private login if it is a
+# newer one: its refresh token differs (a rotation, which revoked the current token, so it must be
+# kept), or it has a different access token that expires no sooner. A sign-in (DIR/.signin) is
+# taken whatever it holds. Every run clears staging before
+# it starts, so there is never an older renewal left there. It returns non-zero, having changed
+# nothing, when DIR cannot be read or is incomplete (2), or the login cannot be read or a copy did
+# not take (1). (It is called as an `if` condition, where `set -e` does not apply: every step is
+# checked.)
+adopt() {
+  local d=$1 t a e cur cura cure
+  [ -s "$d/.credentials.json" ] && [ -s "$d/.claude.json" ] || return 2   # never staged like this
+  t=$(field "$d/.credentials.json" refreshToken) || return 2
+  a=$(field "$d/.credentials.json" accessToken) || return 2
+  e=$(jq -er '.claudeAiOauth.expiresAt // 0' "$d/.credentials.json") || return 2
+  jq -e . "$d/.claude.json" >/dev/null 2>&1 || return 2
+  [ -n "$t" ] && [ -n "$a" ] || return 2   # incomplete: never adopted, never deleted
+  # A sign-in replaces the login whatever it holds (even one that no longer reads); a renewal is
+  # adopted only if it is newer than the login.
+  if [ ! -e "$d/.signin" ]; then
+    cur=$(field $P/.credentials.json refreshToken) || return 1
+    cura=$(field $P/.credentials.json accessToken) || return 1
+    cure=$(expiry $P/.credentials.json)
+  fi
+  if [ -e "$d/.signin" ] || [ "$t" != "$cur" ] || { [ "$a" != "$cura" ] && [ "$e" -ge "$cure" ]; }; then
+    put "$d/.claude.json" $P/.claude.json || return 1
+    put "$d/.credentials.json" $P/.credentials.json || return 1
+    cmp -s "$d/.credentials.json" $P/.credentials.json || { echo "adopting the login from $d did not take" >&2; return 1; }
+  fi
+}
+
+# recover: finish what an earlier run left in staging (a renewal, or a sign-in being saved);
+# staging is removed only once adopted. Staging that cannot be read or is incomplete is set aside
+# (bad.*), never adopted and never in the way. Staging that could not be copied (a disk error)
+# stays, and the command stops: the next run tries again.
+recover() {
+  local d rc
+  for d in $P/stage.*; do
+    [ -d "$d" ] || continue
+    rc=0; adopt "$d" || rc=$?
+    case $rc in
+    0) rm -rf "$d" ;;
+    2) mv -T "$d" "$P/bad.${d##*.}"; echo "set aside staging it could not adopt: $P/bad.${d##*.}" >&2 ;;
+    *) echo "could not adopt the login staged in $d; it stays there for the next run" >&2; return 1 ;;
+    esac
+  done
+}
+
+case ${1:-} in
+login)
+  # Sign in in a folder of its own (login.*, which recover never adopts). Once the sign-in is
+  # complete, the folder becomes staging (stage.*), and recover saves it as it saves a renewal: an
+  # interrupted save is finished by the next run, so the account file and the credentials never
+  # stay from two different logins.
+  find "$P" -maxdepth 1 -name 'login.*' -mmin +60 -exec rm -rf {} + 2>/dev/null || true
+  s=$(mktemp -d $P/login.XXXXXX)
+  trap 'rm -rf "$s"' EXIT
+  CLAUDE_CONFIG_DIR=$s timeout --foreground -k 5 1800 claude auth login --claudeai 9>&-
+  [ -s $s/.credentials.json ] && [ -s $s/.claude.json ] || { echo "no login was saved" >&2; exit 1; }
+  t=$(field $s/.credentials.json refreshToken)
+  [ -n "$t" ] || { echo "the new login has no refresh token" >&2; exit 1; }
+  [ -n "$(field $s/.credentials.json accessToken)" ] || { echo "the new login has no access token" >&2; exit 1; }
+  flock 9
+  recover
+  : > $s/.signin
+  sync $s/.credentials.json $s/.claude.json $s/.signin
+  st=$P/stage.${s##*.}
+  mv -T "$s" "$st"
+  trap - EXIT
+  sync $P
+  recover
+  [ "$(field $P/.credentials.json refreshToken)" = "$t" ] || { echo "saving the new login did not take" >&2; exit 1; }
+  echo "expires_at $(expiry $P/.credentials.json)"
+  ;;
+renew-if-due)
+  recover
+  # The proxy's renewal: only if the login still expires within $2 seconds once the lock is held
+  # (another run may have just renewed it).
+  [ -s $P/.credentials.json ] || { echo "not signed in" >&2; exit 2; }
+  left=$(( $(expiry $P/.credentials.json) / 1000 - $(date +%s) ))
+  if [ "$left" -gt "${2:-1800}" ]; then echo "expires_at $(expiry $P/.credentials.json)"; exit 0; fi
+  ;&  # due: renew, still holding the lock
+renew)
+  recover
+  [ -s $P/.credentials.json ] || { echo "not signed in" >&2; exit 2; }
+  # A copy whose access token is marked expired: a one-turn request makes Claude refresh it the
+  # way it always does before calling the API (`claude auth status` only reads it). It is made in
+  # a folder recover ignores (tmp.*), and only once complete renamed to stage.*, the staging on
+  # this disk that holds the only working refresh token once Claude has rotated it.
+  w=$(mktemp -d $P/tmp.XXXXXX)
+  jq '.claudeAiOauth.expiresAt = 0' $P/.credentials.json > $w/.credentials.json
+  cp $P/.claude.json $w/.claude.json
+  sync $w/.credentials.json $w/.claude.json
+  s=$P/stage.${w##*.}
+  mv "$w" "$s"
+  sync $P
+  old=$(field $P/.credentials.json refreshToken); olda=$(field $P/.credentials.json accessToken)
+  ( cd $s && CLAUDE_CONFIG_DIR=$s timeout -k 10 120 claude -p --model haiku --max-turns 1 \
+      "Reply with the single word OK." > $s/status.out 2>&1 9>&- ) || true
+  sync $s/.credentials.json
+  new=$(field $s/.credentials.json refreshToken); newa=$(field $s/.credentials.json accessToken)
+  exp=$(expiry $s/.credentials.json)
+  now=$(( $(date +%s) * 1000 ))
+  if [ -z "$new" ] || [ -z "$newa" ] || { [ "$new" = "$old" ] && [ "$newa" = "$olda" ]; } || [ "$exp" -lt $(( now + 3600000 )) ]; then
+    # Claude's output can name the account: report only its last line, without addresses.
+    msg=$(tail -n 1 $s/status.out | sed -E 's/[^ ]+@[^ ]+/<redacted>/g' | cut -c1-200)
+    # Not rotated: the current login still works, and the staging copy is not needed. A rotated
+    # refresh token stays staged (the next run adopts it), since the old one no longer works.
+    [ "$new" = "$old" ] && rm -rf "$s"
+    echo "claude did not refresh the login: $msg" >&2; exit 1
+  fi
+  adopt "$s" || { echo "the renewed login is staged in $s; the next run adopts it" >&2; exit 1; }
+  rm -rf "$s"
+  echo "expires_at $exp"
+  ;;
+status)
+  recover
+  [ -s $P/.credentials.json ] || { echo "not signed in" >&2; exit 2; }
+  echo "expires_at $(expiry $P/.credentials.json)"
+  ;;
+profile)
+  recover
+  # The sessions' placeholder login: the real login's subscription, scopes and account, with fake
+  # tokens that never expire. Only the fields named here go: anything else Claude adds to its
+  # login one day stays here. Only the proxy turns the placeholder into the real token.
+  [ -s $P/.credentials.json ] && [ -s $P/.claude.json ] || { echo "not signed in" >&2; exit 2; }
+  jq -ce --slurpfile a $P/.claude.json --arg p "$PLACEHOLDER" \
+    '{claudeAiOauth: ({accessToken: $p, refreshToken: "s-claude-placeholder", expiresAt: 4102444800000,
+        scopes: .claudeAiOauth.scopes, subscriptionType: .claudeAiOauth.subscriptionType,
+        rateLimitTier: .claudeAiOauth.rateLimitTier} | with_entries(select(.value != null))),
+      oauthAccount: $a[0].oauthAccount, userID: $a[0].userID}
+     | select(.oauthAccount | type == "object")' $P/.credentials.json \
+    || { echo "the login cannot be read" >&2; exit 1; }
+  ;;
+*) echo "usage: s-claude-keeper login|renew|renew-if-due SECONDS|status|profile" >&2; exit 2 ;;
+esac

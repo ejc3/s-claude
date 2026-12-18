@@ -1,0 +1,9 @@
+{
+  "permissions": { "defaultMode": "auto" },
+  "hooks": {
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "/usr/local/bin/s-claude-state working" }] }],
+    "PreToolUse":       [{ "hooks": [{ "type": "command", "command": "/usr/local/bin/s-claude-state working" }] }],
+    "Stop":             [{ "hooks": [{ "type": "command", "command": "/usr/local/bin/s-claude-state idle" }] }],
+    "Notification":     [{ "matcher": "idle_prompt|permission_prompt", "hooks": [{ "type": "command", "command": "/usr/local/bin/s-claude-state idle" }] }]
+  }
+}

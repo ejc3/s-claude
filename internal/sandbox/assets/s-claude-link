@@ -1,0 +1,32 @@
+#!/bin/bash
+# s-claude-link: reads this session's link to the keeper on stdin and saves it. s-claude sends it
+# before Claude starts: {hostname, token} (Archil's port ingress for the keeper's proxy and this
+# session's port token for it), ca (the keeper's CA certificate, public), profile (the placeholder
+# login: the real login's subscription, scopes and account, with fake tokens), hold (the port
+# token s-claude-watch holds this sandbox up with) and idle (seconds before an unused session
+# pauses). No real Claude token is ever here: a profile with another field, or anything that looks
+# like an Anthropic token besides the placeholder, is refused.
+set -euo pipefail
+umask 077
+D=${S_CLAUDE_ETC:-/etc/s-claude}
+PLACEHOLDER=sk-ant-oat01-s-claude-placeholder
+mkdir -p "$D"
+t=$(mktemp "$D/link.XXXXXX")
+trap 'rm -f "$t" "$t.ca" "$t.new"' EXIT
+cat > "$t"
+jq -e --arg p "$PLACEHOLDER" '
+  (.hostname | type == "string" and length > 0) and (.token | type == "string" and length > 0)
+  and (.ca | type == "string" and contains("BEGIN CERTIFICATE"))
+  and (.profile.claudeAiOauth.accessToken == $p)
+  and (.profile.claudeAiOauth.refreshToken | type == "string" and startswith("s-claude-"))
+  and (.profile.claudeAiOauth | keys - ["accessToken","refreshToken","expiresAt","scopes","subscriptionType","rateLimitTier"] | length == 0)
+  and (.profile.oauthAccount | type == "object")
+  and (.profile | keys - ["claudeAiOauth","oauthAccount","userID"] | length == 0)
+  and ([.profile | .. | strings | select(startswith("sk-ant-") and . != $p)] | length == 0)
+  and (.hold.hostname | type == "string" and length > 0) and (.hold.token | type == "string" and length > 0)
+  and (.idle | type == "number" and . > 0)' "$t" >/dev/null \
+  || { echo "s-claude-link: refused: not a link (or it carries a real token)" >&2; exit 1; }
+jq -r .ca "$t" > "$t.ca"
+chmod 644 "$t.ca"
+mv "$t.ca" "$D/keeper-ca.pem"
+jq '{hostname, token, profile, hold, idle}' "$t" > "$t.new" && mv "$t.new" "$D/link.json"
